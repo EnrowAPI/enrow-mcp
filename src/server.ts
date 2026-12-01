@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { RequestId } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
@@ -8,6 +9,175 @@ const BASE_URL = 'https://api.enrow.io';
 // The tokens that the Enrow OAuth server issues carry this prefix; an API key
 // never does. The Enrow API routes on it too.
 const PLUGIN_TOKEN_PREFIX = 'enrow_mcp_';
+
+// What one request to the Enrow API gave: the message of the error that kept
+// it from being sent or answered, or the response with its body read (`data`
+// is the body parsed as JSON, or undefined), and the credential as it was sent.
+type Sent = { failure: string } | { res: Response; raw: string; data: any; credential: string };
+
+/**
+ * Sends one request to the Enrow API with the credential of `getApiKey`,
+ * signed when a channel secret is configured, and reads its body.
+ */
+async function sendSigned(
+  getApiKey: () => string,
+  getChannelSecret: ChannelSecretProvider | undefined,
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<Sent> {
+  let res: Response;
+  // The credential as fetch sends it, without surrounding whitespace: what
+  // a proof signs and what the Enrow API reads.
+  let credential = '';
+  try {
+    const url = new URL(`${BASE_URL}${path}`);
+    const headers: Record<string, string> = {
+      'x-api-key': getApiKey(),
+      'Content-Type': 'application/json',
+    };
+    // Signs upstream requests when a channel secret is configured. The path
+    // and the query are read from the URL that is sent, not from `path`.
+    // Signing never blocks a call: on any failure the request goes unsigned.
+    try {
+      credential = new Headers(headers).get('x-api-key') ?? headers['x-api-key'];
+      const secret = await getChannelSecret?.();
+      if (secret) {
+        headers[CHANNEL_PROOF_HEADER] = computeChannelProof(
+          secret,
+          { credential, method, path: url.pathname, query: url.search.slice(1) },
+          Math.floor(Date.now() / 1000),
+        );
+      }
+    } catch {
+      delete headers[CHANNEL_PROOF_HEADER];
+    }
+    res = await fetch(url, {
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+      ...(signal ? { signal } : {}),
+    });
+  } catch (err) {
+    return { failure: err instanceof Error ? err.message : String(err) };
+  }
+
+  // Read the body as text first — an empty or non-JSON body (proxy error page,
+  // 204, gateway timeout) would otherwise make res.json() throw and crash the tool.
+  const raw = await res.text();
+  let data: any;
+  try {
+    data = raw ? JSON.parse(raw) : undefined;
+  } catch {
+    data = undefined;
+  }
+  return { res, raw, data, credential };
+}
+
+// The body of an answer as a tool gives it: indented JSON, or the text as it came.
+function bodyText({ raw, data }: { raw: string; data: unknown }): string {
+  return data !== undefined ? JSON.stringify(data, null, 2) : raw || '(empty response)';
+}
+
+// Whether the plan tools exist for a connection, as the Enrow API answered it:
+// by SHA-256 of the credential, never the credential itself, for 5 minutes, at
+// most 1,000 connections (the oldest answer goes first).
+const PLANS_ACCESS_TTL_MS = 5 * 60 * 1000;
+const PLANS_ACCESS_MAX = 1000;
+const PLANS_ACCESS_TIMEOUT_MS = 2000;
+let plansAccessTimeoutMs = PLANS_ACCESS_TIMEOUT_MS;
+const plansAccess = new Map<string, { plans: boolean; at: number }>();
+
+/** Forgets every answer kept by `fetchPlansAccess` (tests). */
+export function resetPlansAccessCache(): void {
+  plansAccess.clear();
+}
+
+/** Sets how long `fetchPlansAccess` waits, or back to 2 seconds (tests). */
+export function setPlansAccessTimeout(ms = PLANS_ACCESS_TIMEOUT_MS): void {
+  plansAccessTimeoutMs = ms;
+}
+
+/**
+ * Whether the Enrow API opens the plan tools (`list_plans`,
+ * `get_plan_payment_link`) to this connection: `GET /mpp/access` answers 200
+ * `{ "plans": true }`. The API knows where the connection comes from and
+ * whether the account may buy a plan; this server guesses nothing. An API key
+ * is never asked: it has no plan tools. Never throws, and answers within 2
+ * seconds whatever hangs (the reading of the channel secret, the request, its
+ * body): any other outcome is `false`.
+ *
+ * An answer of the API is kept 5 minutes: a 200 with a JSON body, or a refusal
+ * (a 4xx other than 429). A `false` is kept as well, so an account that the
+ * API has just opened the tools to may wait up to 5 minutes, per container,
+ * before it sees them. A failure is not kept: network error, timeout, 429,
+ * 5xx, a 200 whose body is not JSON.
+ */
+export async function fetchPlansAccess(credential: string, getChannelSecret?: ChannelSecretProvider): Promise<boolean> {
+  // The prefix is read from the credential as fetch sends it, as `request` reads it.
+  let sentCredential: string;
+  try {
+    sentCredential = new Headers({ 'x-api-key': credential }).get('x-api-key') ?? '';
+  } catch {
+    return false;
+  }
+  if (!sentCredential.startsWith(PLUGIN_TOKEN_PREFIX)) return false;
+
+  const key = createHash('sha256').update(sentCredential, 'utf8').digest('hex');
+  const kept = plansAccess.get(key);
+  if (kept && Date.now() - kept.at < PLANS_ACCESS_TTL_MS) return kept.plans;
+
+  // The answer races a deadline. At the deadline the request is aborted and
+  // the answer is `false`; whatever comes later is dropped, never kept. The
+  // timer goes as soon as either side wins, and never keeps the process alive.
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort(new DOMException('The Enrow API did not answer in time', 'TimeoutError'));
+      resolve(false);
+    }, plansAccessTimeoutMs);
+    timer.unref();
+  });
+  try {
+    return await Promise.race([askPlansAccess(key, credential, getChannelSecret, controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Asks the Enrow API and keeps its answer, unless `signal` was aborted by the
+// deadline in the meantime. Never rejects.
+async function askPlansAccess(
+  key: string,
+  credential: string,
+  getChannelSecret: ChannelSecretProvider | undefined,
+  signal: AbortSignal,
+): Promise<boolean> {
+  let plans: boolean;
+  try {
+    const sent = await sendSigned(() => credential, getChannelSecret, 'GET', '/mpp/access', undefined, signal);
+    if ('failure' in sent) return false;
+    const { status } = sent.res;
+    if (status === 200 && sent.data !== undefined) {
+      plans = sent.data?.plans === true;
+    } else if (status >= 400 && status < 500 && status !== 429) {
+      plans = false;
+    } else {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  // Too late: the caller has had its `false` already.
+  if (signal.aborted) return false;
+
+  plansAccess.delete(key);
+  plansAccess.set(key, { plans, at: Date.now() });
+  while (plansAccess.size > PLANS_ACCESS_MAX) plansAccess.delete(plansAccess.keys().next().value as string);
+  return plans;
+}
 
 /**
  * Build an Enrow MCP server instance. The Enrow API key is resolved lazily
@@ -24,67 +194,35 @@ const PLUGIN_TOKEN_PREFIX = 'enrow_mcp_';
  * tool error: any answer to an API key (its 401 can also be the phone
  * feature), a refused channel proof (`channel_refused`: the token may be fine,
  * a new sign-in would not help), a 403, a 5xx.
+ *
+ * With `options.plans` true, and only then, two tools follow the thirteen:
+ * `list_plans` and `get_plan_payment_link` (see `fetchPlansAccess`). Without
+ * it, the tools and their definitions are those of 1.2.0, to the byte.
  */
 export function createEnrowServer(
   getApiKey: () => string,
   getChannelSecret?: ChannelSecretProvider,
   onCredentialRefused?: (message: string, requestId: RequestId) => void,
+  options?: { plans?: boolean },
 ): McpServer {
-  // `extra` is what the SDK passes to a tool callback: it names the JSON-RPC
-  // request that the call answers.
-  async function request(extra: { requestId: RequestId }, method: string, path: string, body?: unknown) {
-    let res: Response;
-    // The credential as fetch sends it, without surrounding whitespace: what
-    // a proof signs and what the Enrow API reads.
-    let credential = '';
-    try {
-      const url = new URL(`${BASE_URL}${path}`);
-      const headers: Record<string, string> = {
-        'x-api-key': getApiKey(),
-        'Content-Type': 'application/json',
-      };
-      // Signs upstream requests when a channel secret is configured. The path
-      // and the query are read from the URL that is sent, not from `path`.
-      // Signing never blocks a call: on any failure the request goes unsigned.
-      try {
-        credential = new Headers(headers).get('x-api-key') ?? headers['x-api-key'];
-        const secret = await getChannelSecret?.();
-        if (secret) {
-          headers[CHANNEL_PROOF_HEADER] = computeChannelProof(
-            secret,
-            { credential, method, path: url.pathname, query: url.search.slice(1) },
-            Math.floor(Date.now() / 1000),
-          );
-        }
-      } catch {
-        delete headers[CHANNEL_PROOF_HEADER];
-      }
-      res = await fetch(url, {
-        method,
-        headers,
-        body: body ? JSON.stringify(body) : undefined,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { content: [{ type: 'text' as const, text: `Network error calling Enrow API: ${msg}` }], isError: true };
-    }
+  const plans = options?.plans === true;
 
-    // Read the body as text first — an empty or non-JSON body (proxy error page,
-    // 204, gateway timeout) would otherwise make res.json() throw and crash the tool.
-    const raw = await res.text();
-    let data: any;
-    try {
-      data = raw ? JSON.parse(raw) : undefined;
-    } catch {
-      data = undefined;
+  // What a tool answers once its request to the Enrow API went: a refusal or a
+  // failure is a tool error. `more` follows the text of a refusal. `extra` is
+  // what the SDK passes to a tool callback: it names the JSON-RPC request that
+  // the call answers.
+  function answer(extra: { requestId: RequestId }, sent: Sent, more = '') {
+    if ('failure' in sent) {
+      return { content: [{ type: 'text' as const, text: `Network error calling Enrow API: ${sent.failure}` }], isError: true };
     }
+    const { res, raw, data, credential } = sent;
 
     if (!res.ok) {
       const detail =
         (data && typeof data === 'object' && (data.message ?? data.reason)) ||
         raw ||
         res.statusText;
-      const text = `Error ${res.status}: ${detail}`;
+      const text = `Error ${res.status}: ${detail}${more}`;
       if (res.status === 401 && credential.startsWith(PLUGIN_TOKEN_PREFIX) && data?.reason === 'credential_refused') {
         onCredentialRefused?.(text, extra.requestId);
       }
@@ -98,8 +236,11 @@ export function createEnrowServer(
       return { content: [{ type: 'text' as const, text: `Still processing (202) — call the matching get_* tool again with the same id in a few seconds.\n${text}` }] };
     }
 
-    const text = data !== undefined ? JSON.stringify(data, null, 2) : raw || '(empty response)';
-    return { content: [{ type: 'text' as const, text }] };
+    return { content: [{ type: 'text' as const, text: bodyText(sent) }] };
+  }
+
+  async function request(extra: { requestId: RequestId }, method: string, path: string, body?: unknown) {
+    return answer(extra, await sendSigned(getApiKey, getChannelSecret, method, path, body));
   }
 
   const server = new McpServer({
@@ -309,10 +450,52 @@ export function createEnrowServer(
 
   server.tool(
     'get_account_info',
-    'Get the remaining credit balance and the registered webhook URLs of the connected Enrow account. Use only when the user asks about their Enrow credits or webhooks.',
+    plans
+      ? 'Get the remaining credit balance and the registered webhook URLs of the connected Enrow account. Use only when the user asks about their Enrow credits or webhooks, or after the user says a payment made through get_plan_payment_link is done, to confirm the new balance.'
+      : 'Get the remaining credit balance and the registered webhook URLs of the connected Enrow account. Use only when the user asks about their Enrow credits or webhooks.',
     {},
     { title: 'Get account info', ...READ },
     async (_params, extra) => request(extra, 'GET', '/account/info')
+  );
+
+  if (!plans) return server;
+
+  // ── Plans ── Only for a connection that the Enrow API opens them to.
+
+  server.tool(
+    'list_plans',
+    'List the monthly credit plans of Enrow with their prices excluding tax, in the smallest unit of each currency. Read-only, no charge. Use only when the user asks what Enrow plans cost or wants to buy one.',
+    {},
+    { title: 'List plans', ...READ },
+    async (_params, extra) => request(extra, 'GET', '/mpp/plans')
+  );
+
+  // The tool creates a payment link, so it is not read-only; it charges
+  // nothing and changes no plan, so it is not destructive. It asks the Enrow
+  // API only, about the caller's own account, hence closed-world.
+  const PAYMENT_LINK = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
+
+  server.tool(
+    'get_plan_payment_link',
+    'Get a payment link for one monthly Enrow plan, for the connected Enrow account. The link opens a Stripe-hosted page where the user pays by card themselves: this tool charges nothing and the assistant never pays. Use only when the user asked to buy a plan, or agreed to after a search could not run for lack of credits. Give payment_url to the user as it is. Once the user says the payment is done, call get_account_info to read the new balance.',
+    {
+      credits: z.number().int().positive().describe('Monthly credits of the plan, exactly as returned by list_plans'),
+    },
+    { title: 'Get plan payment link', ...PAYMENT_LINK },
+    async (params, extra) => {
+      const sent = await sendSigned(getApiKey, getChannelSecret, 'POST', `/mpp/plans/${params.credits}`);
+      if ('failure' in sent) return answer(extra, sent);
+      // A 402 carries the link. A 409 with a link: the billing details are
+      // missing, and the page of the link asks for them first. Either way the
+      // user gets a link to follow: a result, not an error.
+      const { status } = sent.res;
+      if (status === 402 || (status === 409 && typeof sent.data?.payment_url === 'string' && sent.data.payment_url)) {
+        return { content: [{ type: 'text' as const, text: bodyText(sent) }] };
+      }
+      // Another refusal may point at the page of the plans in the Enrow app.
+      const purchaseUrl = sent.data?.purchase_url;
+      return answer(extra, sent, typeof purchaseUrl === 'string' && purchaseUrl ? `\npurchase_url: ${purchaseUrl}` : '');
+    }
   );
 
   return server;

@@ -1,0 +1,445 @@
+{
+  "tools": [
+    {
+      "name": "find_email",
+      "description": "Find the work email address of one specific, named person at a specific company. Use only when the user explicitly asks for the work email of a named person and gives the company domain or name. Asynchronous: returns a search id, then call get_email_result with it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fullname": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Full name of the person to look up (e.g. \"Tim Cook\")"
+          },
+          "company_domain": {
+            "type": "string",
+            "description": "Website domain of the company the person works at (e.g. \"apple.com\"). Preferred over company_name."
+          },
+          "company_name": {
+            "type": "string",
+            "description": "Name of the company the person works at (e.g. \"Apple Inc.\"). Used only when company_domain is not given."
+          },
+          "company_country": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 2,
+            "description": "Two-letter ISO 3166-1 country code of the company (e.g. \"FR\"), only to disambiguate company_name when company_domain is not given. Not the location of the user."
+          }
+        },
+        "required": [
+          "fullname"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Find email",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "get_email_result",
+      "description": "Retrieve the status and result of an email search started with find_email, by its search id.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Search ID returned from find_email"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Get email result",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "find_emails_bulk",
+      "description": "Find the work email addresses of a list of specific, named people (up to 5,000) in one batch. Use only when the user explicitly provides such a list with a company for each person. Asynchronous: returns a batch id, then call get_emails_bulk_result with it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "searches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "fullname": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Full name of the person"
+                },
+                "company_domain": {
+                  "type": "string",
+                  "description": "Website domain of the company of the person (preferred)"
+                },
+                "company_name": {
+                  "type": "string",
+                  "description": "Name of the company of the person, when the domain is unknown"
+                }
+              },
+              "required": [
+                "fullname"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 5000,
+            "description": "One entry per person to look up; each needs company_domain or company_name"
+          },
+          "company_country": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 2,
+            "description": "Two-letter ISO 3166-1 country code applied to entries that only have company_name. Not the location of the user."
+          }
+        },
+        "required": [
+          "searches"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Find emails (bulk)",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "get_emails_bulk_result",
+      "description": "Retrieve the status and results of a bulk email search started with find_emails_bulk, by its batch id.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Batch ID returned from find_emails_bulk"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Get bulk email results",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "verify_email",
+      "description": "Check whether one specific email address is deliverable (exists and accepts mail), including on catch-all domains. Use only when the user explicitly asks to verify or validate a given address; not for questions about the mailbox or email setup of the user. Asynchronous: returns a verification id, then call get_verification_result with it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email",
+            "description": "The email address to verify"
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Verify email",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "get_verification_result",
+      "description": "Retrieve the status and result of an email verification started with verify_email, by its verification id.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Verification ID returned from verify_email"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Get verification result",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "verify_emails_bulk",
+      "description": "Check the deliverability of a list of email addresses (up to 5,000) in one batch. Use only when the user explicitly provides a list of addresses to verify. Asynchronous: returns a batch id, then call get_verifications_bulk_result with it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "emails": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "email"
+            },
+            "minItems": 1,
+            "maxItems": 5000,
+            "description": "The email addresses to verify"
+          }
+        },
+        "required": [
+          "emails"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Verify emails (bulk)",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "get_verifications_bulk_result",
+      "description": "Retrieve the status and results of a bulk email verification started with verify_emails_bulk, by its batch id.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Batch ID returned from verify_emails_bulk"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Get bulk verification results",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "find_phone",
+      "description": "Find the professional mobile phone number of one specific, named person. Use only when the user explicitly asks for the phone number of a named person and identifies them by a LinkedIn profile URL, or by first name + last name + company. Not for general or customer-service numbers. Asynchronous: returns a search id, then call get_phone_result with it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "linkedin_url": {
+            "type": "string",
+            "description": "LinkedIn profile URL of the person (preferred; when given, the other fields are not needed)"
+          },
+          "first_name": {
+            "type": "string",
+            "description": "First name of the person (with last_name and a company, when there is no LinkedIn URL)"
+          },
+          "last_name": {
+            "type": "string",
+            "description": "Last name of the person"
+          },
+          "company_domain": {
+            "type": "string",
+            "description": "Website domain of the company of the person (preferred over company_name)"
+          },
+          "company_name": {
+            "type": "string",
+            "description": "Name of the company of the person, when the domain is unknown"
+          }
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Find phone",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "get_phone_result",
+      "description": "Retrieve the status and result of a phone search started with find_phone, by its search id.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Search ID returned from find_phone"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Get phone result",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "find_phones_bulk",
+      "description": "Find the professional mobile phone numbers of a list of specific, named people (up to 3,000) in one batch. Use only when the user explicitly provides such a list, each person identified by a LinkedIn URL or by first name + last name + company. Asynchronous: returns a batch id, then call get_phones_bulk_result with it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "searches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "linkedin_url": {
+                  "type": "string",
+                  "description": "LinkedIn profile URL of the person (preferred)"
+                },
+                "first_name": {
+                  "type": "string",
+                  "description": "First name (with last_name and a company, when there is no LinkedIn URL)"
+                },
+                "last_name": {
+                  "type": "string",
+                  "description": "Last name"
+                },
+                "company_domain": {
+                  "type": "string",
+                  "description": "Website domain of the company of the person"
+                },
+                "company_name": {
+                  "type": "string",
+                  "description": "Name of the company of the person, when the domain is unknown"
+                }
+              },
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 3000,
+            "description": "One entry per person to look up"
+          }
+        },
+        "required": [
+          "searches"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Find phones (bulk)",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "get_phones_bulk_result",
+      "description": "Retrieve the status and results of a bulk phone search started with find_phones_bulk, by its batch id.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Batch ID returned from find_phones_bulk"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Get bulk phone results",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "get_account_info",
+      "description": "Get the remaining credit balance and the registered webhook URLs of the connected Enrow account. Use only when the user asks about their Enrow credits or webhooks.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      },
+      "annotations": {
+        "title": "Get account info",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    }
+  ]
+}

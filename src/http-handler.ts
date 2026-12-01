@@ -23,7 +23,7 @@ import { getRequestListener } from '@hono/node-server';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { isJSONRPCNotification, isJSONRPCRequest, type RequestId } from '@modelcontextprotocol/sdk/types.js';
 import type { ChannelSecretProvider } from './channel-proof.js';
-import { createEnrowServer } from './server.js';
+import { createEnrowServer, fetchPlansAccess } from './server.js';
 
 const MCP_PATH = process.env.MCP_PATH ?? '/mcp';
 
@@ -92,6 +92,20 @@ function withoutSelfCancellations(body: unknown): unknown {
   const ids = new Set<unknown>(body.filter(isJSONRPCRequest).map((message) => message.id));
   return body.filter(
     (message) => !(isJSONRPCNotification(message) && message.method === 'notifications/cancelled' && ids.has(message.params?.requestId)),
+  );
+}
+
+// The plan tools exist only for a connection that the Enrow API opens them to
+// (see `fetchPlansAccess`). The API is asked only when a request of the body
+// (one message or a batch) would see them: a tools/list, or a call of one of
+// them. For any other body, and any connection the API does not open them to,
+// the server is the one of 1.2.0, and a call of either tool is an unknown tool.
+const PLAN_TOOLS = new Set<unknown>(['list_plans', 'get_plan_payment_link']);
+function asksForPlans(body: unknown): boolean {
+  return (Array.isArray(body) ? body : [body]).some(
+    (message) =>
+      isJSONRPCRequest(message) &&
+      (message.method === 'tools/list' || (message.method === 'tools/call' && PLAN_TOOLS.has(message.params?.name))),
   );
 }
 
@@ -176,13 +190,20 @@ export async function listener(
     return;
   }
 
+  const plans = asksForPlans(parsedBody) ? await fetchPlansAccess(apiKey, getChannelSecret) : false;
+
   // Stateless: a fresh server + transport per request. A tool call whose
   // plugin token the Enrow API refuses leaves the text of its error here,
   // under the id of its JSON-RPC request.
   const refusals = new Map<RequestId, string>();
-  const server = createEnrowServer(() => apiKey, getChannelSecret, (message, requestId) => {
-    refusals.set(requestId, message);
-  });
+  const server = createEnrowServer(
+    () => apiKey,
+    getChannelSecret,
+    (message, requestId) => {
+      refusals.set(requestId, message);
+    },
+    { plans },
+  );
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
