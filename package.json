@@ -50,7 +50,7 @@
   "devDependencies": {
     "@aws-sdk/client-ssm": "^3.1142.0",
     "@types/node": "^20.0.0",
-    "tsup": "^8.0.0",
+    "tsup": "^9.0.0",
     "tsx": "^4.0.0",
     "typescript": "^5.3.0"
   }
