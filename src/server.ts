@@ -10,6 +10,16 @@ const BASE_URL = 'https://api.enrow.io';
 // never does. The Enrow API routes on it too.
 const PLUGIN_TOKEN_PREFIX = 'enrow_mcp_';
 
+// The most array elements and object keys that the arguments of one tool call
+// may hold. The SDK counts them before it validates anything, and a call over
+// the limit is a tool error: without it, every element of an oversized list
+// would be validated, and its errors kept, before the list is refused for its
+// length. The longest list a tool takes is 5,000 people of three fields each
+// (find_emails_bulk): 20,002 with the keys of the call. The limit leaves room
+// for three more keys in each entry, which the schema drops: an entry that
+// carries a field this server does not read is not refused for it.
+const MAX_TOOL_INPUT_ELEMENTS = 40_000;
+
 // What one request to the Enrow API gave: the message of the error that kept
 // it from being sent or answered, or the response with its body read (`data`
 // is the body parsed as JSON, or undefined), and the credential as it was sent.
@@ -243,10 +253,7 @@ export function createEnrowServer(
     return answer(extra, await sendSigned(getApiKey, getChannelSecret, method, path, body));
   }
 
-  const server = new McpServer({
-    name: 'enrow',
-    version: '1.2.0',
-  });
+  const server = new McpServer({ name: 'enrow', version: '1.2.0' }, { maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS });
 
   // Annotation presets. `find_*`/`verify_*` create an async job and spend
   // credits, so they are not read-only; `get_*` retrievals are read-only.

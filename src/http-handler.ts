@@ -27,6 +27,43 @@ import { createEnrowServer, fetchPlansAccess } from './server.js';
 
 const MCP_PATH = process.env.MCP_PATH ?? '/mcp';
 
+// The largest body the MCP path keeps: 2 MiB. The longest list a bulk tool
+// takes (5,000 people) is well under 1 MiB, and a Lambda invocation carries
+// 6 MB at most. The transport has a limit of its own (`maxRequestBodySize`),
+// which never applies here: the body reaches it already parsed.
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+// The most messages one JSON-RPC batch may hold: the limit of the transport.
+// The transport refuses a longer batch only once this listener has gone
+// through it several times, one schema check per message (a batch of a million
+// zeros took 22 seconds to refuse), so it is refused here first, with the
+// answer of the transport.
+const MAX_BATCH_MESSAGES = 100;
+
+// The most array elements and object keys one body may hold, messages and
+// arguments together. A tool call has a limit of its own (see
+// `MAX_TOOL_INPUT_ELEMENTS` in server.ts), but a batch holds up to 100 calls:
+// without this one, 100 lists each under that limit are validated element by
+// element, and every error is written to the response. One call at its limit
+// fits.
+const MAX_BODY_ELEMENTS = 50_000;
+
+// Counts array elements and object keys in `value`, at any depth, as the SDK
+// counts those of a tool call. Stops once the count passes `max`.
+function elementCount(value: unknown, max: number): number {
+  let count = 0;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (node === null || typeof node !== 'object') continue;
+    for (const child of Array.isArray(node) ? node : Object.values(node)) {
+      if (++count > max) return count;
+      if (child !== null && typeof child === 'object') stack.push(child);
+    }
+  }
+  return count;
+}
+
 // OAuth discovery (RFC 9728). Gated behind a flag so we only advertise OAuth
 // once the Enrow Authorization Server routes are live — advertising a broken
 // AS would make clients attempt OAuth instead of falling back to header keys.
@@ -179,14 +216,51 @@ export async function listener(
 
   // Pre-read and parse the JSON-RPC body so the transport doesn't have to
   // re-read the stream (the documented handleRequest(req, res, body) pattern).
+  // Past the limit nothing more is kept. The rest is still read, and dropped:
+  // leaving the loop early would destroy the request, and its socket with it,
+  // before the client could read the 413.
   const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk as Buffer);
+  let received = 0;
+  for await (const chunk of req) {
+    received += (chunk as Buffer).byteLength;
+    if (received <= MAX_BODY_BYTES) chunks.push(chunk as Buffer);
+  }
+  if (received > MAX_BODY_BYTES) {
+    sendJson(res, 413, {
+      jsonrpc: '2.0',
+      error: { code: -32000, message: `Payload Too Large: Request body must not exceed ${MAX_BODY_BYTES} bytes` },
+      id: null,
+    });
+    return;
+  }
   const rawBody = Buffer.concat(chunks).toString('utf8');
   let parsedBody: unknown;
   try {
     parsedBody = rawBody ? JSON.parse(rawBody) : undefined;
   } catch {
     sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' }, id: null });
+    return;
+  }
+
+  // Both limits come before anything goes through the body, and before
+  // anything is asked of the Enrow API.
+  if (Array.isArray(parsedBody) && parsedBody.length > MAX_BATCH_MESSAGES) {
+    sendJson(res, 400, {
+      jsonrpc: '2.0',
+      error: { code: -32600, message: `Invalid Request: Batch must not exceed ${MAX_BATCH_MESSAGES} messages` },
+      id: null,
+    });
+    return;
+  }
+  if (elementCount(parsedBody, MAX_BODY_ELEMENTS) > MAX_BODY_ELEMENTS) {
+    sendJson(res, 413, {
+      jsonrpc: '2.0',
+      error: {
+        code: -32000,
+        message: `Payload Too Large: Request body must not hold more than ${MAX_BODY_ELEMENTS} array elements and object keys`,
+      },
+      id: null,
+    });
     return;
   }
 

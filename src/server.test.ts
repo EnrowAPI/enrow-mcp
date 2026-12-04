@@ -271,3 +271,62 @@ test('without a refusal hook, as over stdio, a refused plugin token stays a tool
   const result = await client.callTool({ name: 'get_account_info', arguments: {} });
   assert.deepEqual(result, { content: [{ type: 'text', text: 'Error 401: refused' }], isError: true });
 });
+
+// ── The size of the arguments of one call ──
+
+const people = (length: number, more: Record<string, unknown> = {}) =>
+  Array.from({ length }, (_, i) => ({ fullname: `Ada Lovelace ${i}`, company_domain: `example-${i}.com`, company_name: `Example ${i}`, ...more }));
+const profiles = (length: number) =>
+  Array.from({ length }, (_, i) => ({
+    linkedin_url: `https://www.linkedin.com/in/ada-${i}`,
+    first_name: 'Ada',
+    last_name: `Lovelace ${i}`,
+    company_domain: `example-${i}.com`,
+    company_name: `Example ${i}`,
+  }));
+const addresses = (length: number) => Array.from({ length }, (_, i) => `ada.${i}@example.com`);
+
+test('the longest list each bulk tool takes, every field given, is under the limit on the elements of a call', async () => {
+  const client = await connect();
+  const calls: [string, Record<string, unknown>][] = [
+    ['find_emails_bulk', { searches: people(5000), company_country: 'GB' }],
+    ['find_phones_bulk', { searches: profiles(3000) }],
+    ['verify_emails_bulk', { emails: addresses(5000) }],
+  ];
+  for (const [name, args] of calls) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.notEqual(result.isError, true, name);
+  }
+  assert.deepEqual(
+    sent.map((s) => s.url),
+    ['https://api.enrow.io/email/find/bulk', 'https://api.enrow.io/phone/bulk', 'https://api.enrow.io/email/verify/bulk'],
+  );
+});
+
+test('the longest list whose every entry carries three fields that no tool reads is still under the limit, and they are not sent', async () => {
+  const client = await connect();
+  const more = { linkedin_url: 'https://www.linkedin.com/in/ada', title: 'Analyst', note: 'x' };
+  const result = await client.callTool({ name: 'find_emails_bulk', arguments: { searches: people(5000, more), company_country: 'GB' } });
+  assert.notEqual(result.isError, true);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(JSON.parse(String(sent[0].body)).searches[0], { fullname: 'Ada Lovelace 0', company_domain: 'example-0.com', company_name: 'Example 0' });
+});
+
+test('a call whose arguments hold more than 40,000 elements is refused before any of them is validated, and nothing is sent', async () => {
+  const client = await connect();
+  // 40,000 entries and the key that holds them: 40,001 elements. No entry is
+  // an address: validated, each would be reported.
+  const result = await client.callTool({ name: 'verify_emails_bulk', arguments: { emails: Array.from({ length: 40_000 }, () => 'x') } });
+  assert.equal(result.isError, true);
+  assert.equal(textOf(result).includes('arguments contain more than the maximum of 40000 elements'), true);
+  assert.equal(textOf(result).includes('Invalid email'), false);
+  assert.equal(sent.length, 0);
+});
+
+test('under that limit, a list that is too long is refused for its length as before', async () => {
+  const client = await connect();
+  const result = await client.callTool({ name: 'verify_emails_bulk', arguments: { emails: addresses(5001) } });
+  assert.equal(result.isError, true);
+  assert.equal(textOf(result).includes('Array must contain at most 5000 element(s)'), true);
+  assert.equal(sent.length, 0);
+});

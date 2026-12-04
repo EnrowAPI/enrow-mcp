@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, mock, test } from 'node:test';
+import { resetPlansAccessCache } from './server.js';
 
 // Test credentials only: an API key, and a plugin token (the prefix of the
 // tokens of the Enrow OAuth server).
@@ -537,4 +538,147 @@ test('behind a standalone Node server, a GET for the SSE stream gets the 405 ins
     server.closeAllConnections();
     server.close();
   }
+});
+
+// ── What one request may carry ──
+
+const LIMIT = 2 * 1024 * 1024;
+const TOO_LARGE_BODY = {
+  jsonrpc: '2.0',
+  error: { code: -32000, message: 'Payload Too Large: Request body must not exceed 2097152 bytes' },
+  id: null,
+};
+const TOO_MANY_ELEMENTS_BODY = {
+  jsonrpc: '2.0',
+  error: { code: -32000, message: 'Payload Too Large: Request body must not hold more than 50000 array elements and object keys' },
+  id: null,
+};
+const TOO_LONG_BATCH_BODY = {
+  jsonrpc: '2.0',
+  error: { code: -32600, message: 'Invalid Request: Batch must not exceed 100 messages' },
+  id: null,
+};
+// One call whose body is exactly `bytes` long: the name fills what is left.
+const findEmailOf = (bytes: number) => {
+  const empty = Buffer.byteLength(JSON.stringify(toolCall(11, 'find_email', { fullname: '', company_domain: 'example.com' })));
+  return toolCall(11, 'find_email', { fullname: 'a'.repeat(bytes - empty), company_domain: 'example.com' });
+};
+// The longest list each bulk tool takes, every field given.
+const PEOPLE_5000 = Array.from({ length: 5000 }, (_, i) => ({
+  fullname: `Ada Lovelace ${i}`,
+  company_domain: `example-${i}.com`,
+  company_name: `Example Company ${i}`,
+}));
+const PROFILES_3000 = Array.from({ length: 3000 }, (_, i) => ({
+  linkedin_url: `https://www.linkedin.com/in/ada-lovelace-${i}`,
+  first_name: 'Ada',
+  last_name: `Lovelace ${i}`,
+  company_domain: `example-${i}.com`,
+  company_name: `Example Company ${i}`,
+}));
+const ADDRESSES_5000 = Array.from({ length: 5000 }, (_, i) => `ada.lovelace.${i}@example-${i}.com`);
+const batchOf = (length: number) => Array.from({ length }, (_, i) => toolCall(i + 1, 'get_account_info'));
+
+test('a body of 2 MiB is read, one byte more gets a 413 and nothing goes upstream', async () => {
+  const atLimit = findEmailOf(LIMIT);
+  assert.equal(Buffer.byteLength(JSON.stringify(atLimit)), LIMIT);
+  assert.equal((await post(discoveryOff, withCredential(API_KEY), atLimit)).status, 200);
+  assert.equal(sent.length, 1);
+  sent.length = 0;
+  assert.deepEqual(await post(discoveryOff, withCredential(API_KEY), findEmailOf(LIMIT + 1)), {
+    status: 413,
+    challenge: null,
+    type: 'application/json',
+    body: TOO_LARGE_BODY,
+  });
+  assert.equal(sent.length, 0);
+});
+
+test('through the Lambda entry point behind the REST API, a body over 2 MiB gets the same 413', async () => {
+  assert.deepEqual(await invokeRestApi(API_KEY, findEmailOf(LIMIT + 1)), {
+    status: 413,
+    challenge: null,
+    type: ['application/json'],
+    body: TOO_LARGE_BODY,
+  });
+  assert.equal(sent.length, 0);
+});
+
+test('the longest list each bulk tool takes is under every limit, and goes upstream as before', async () => {
+  const calls = [
+    toolCall(12, 'find_emails_bulk', { searches: PEOPLE_5000, company_country: 'GB' }),
+    toolCall(12, 'find_phones_bulk', { searches: PROFILES_3000 }),
+    toolCall(12, 'verify_emails_bulk', { emails: ADDRESSES_5000 }),
+  ];
+  for (const call of calls) {
+    assert.equal(Buffer.byteLength(JSON.stringify(call)) < LIMIT / 2, true);
+    for (const result of [await post(discoveryOff, withCredential(API_KEY), call), await invokeRestApi(API_KEY, call)]) {
+      assert.equal(result.status, 200);
+      assert.deepEqual(result.body, toolResult(12, '{\n  "credits": 42\n}'));
+    }
+  }
+  assert.deepEqual(
+    sent.map(({ path }) => path),
+    ['/email/find/bulk', '/email/find/bulk', '/phone/bulk', '/phone/bulk', '/email/verify/bulk', '/email/verify/bulk'],
+  );
+});
+
+test('a batch of 100 requests is answered, each by its own call upstream', async () => {
+  const { status, body } = await post(discoveryOff, withCredential(API_KEY), batchOf(100));
+  assert.equal(status, 200);
+  assert.equal(body.length, 100);
+  assert.equal(sent.length, 100);
+});
+
+test('a batch of more than 100 requests gets a 400, and nothing goes upstream', async () => {
+  assert.deepEqual(await post(discoveryOff, withCredential(API_KEY), batchOf(101)), {
+    status: 400,
+    challenge: null,
+    type: 'application/json',
+    body: TOO_LONG_BATCH_BODY,
+  });
+  assert.deepEqual(await invokeRestApi(API_KEY, batchOf(101)), {
+    status: 400,
+    challenge: null,
+    type: ['application/json'],
+    body: TOO_LONG_BATCH_BODY,
+  });
+  assert.equal(sent.length, 0);
+});
+
+test('with a plugin token, a batch of more than 100 requests that lists the tools asks nothing of the Enrow API', async () => {
+  // No answer kept from an earlier test: asked, the Enrow API would be called.
+  resetPlansAccessCache();
+  const batch = [TOOLS_LIST, ...batchOf(100)];
+  assert.equal((await post(discoveryOff, withCredential(PLUGIN_TOKEN), batch)).status, 400);
+  assert.equal(sent.length, 0);
+});
+
+// The listener goes through a batch several times, one schema check per
+// message: a batch of a million of them took 22 seconds to refuse.
+test('a batch of a million elements that are no messages is refused at once', async () => {
+  const batch = Array.from({ length: 1_000_000 }, () => 0);
+  assert.equal(Buffer.byteLength(JSON.stringify(batch)) < LIMIT, true);
+  const result = await settled(post(discoveryOff, withCredential(API_KEY), batch), 'POST /mcp, a batch of a million');
+  assert.deepEqual(result, { status: 400, challenge: null, type: 'application/json', body: TOO_LONG_BATCH_BODY });
+  assert.equal(sent.length, 0);
+});
+
+// Each call is under the limit of a tool call (40,000), so each list would be
+// validated element by element, and every error written to the response.
+test('a batch of 100 calls that hold more than 50,000 elements together gets a 413, and nothing is validated or sent', async () => {
+  const batch = Array.from({ length: 100 }, (_, i) => toolCall(i + 1, 'verify_emails_bulk', { emails: Array.from({ length: 600 }, () => 0) }));
+  const expected = { status: 413, challenge: null, body: TOO_MANY_ELEMENTS_BODY };
+  assert.deepEqual(await post(discoveryOff, withCredential(API_KEY), batch), { ...expected, type: 'application/json' });
+  assert.deepEqual(await invokeRestApi(API_KEY, batch), { ...expected, type: ['application/json'] });
+  assert.equal(sent.length, 0);
+});
+
+test('one body that is a single list of more than 50,000 elements gets the same 413, whatever its shape', async () => {
+  const list = Array.from({ length: 50_001 }, () => 0);
+  for (const body of [{ jsonrpc: '2.0', id: 1, method: 'ping', params: { list } }, { list }, [list]]) {
+    const { status, body: answered } = await post(discoveryOff, withCredential(API_KEY), body);
+    assert.deepEqual({ status, answered }, { status: 413, answered: TOO_MANY_ELEMENTS_BODY });
+  }
+  assert.equal(sent.length, 0);
 });
