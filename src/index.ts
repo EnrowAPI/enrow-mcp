@@ -12,6 +12,14 @@ function requireEnvKey(): string {
 // Fail fast at startup if the key is missing (local/desktop usage).
 requireEnvKey();
 
-const server = createEnrowServer(requireEnvKey);
+// The contact card is off unless ENROW_MCP_CARD is "1": over stdio nothing
+// says which client is connected, so the one who runs the server opts in. The
+// hosted server never reads this variable: there the Enrow API decides, per
+// connection (see `keptCardAccess`).
+const card = process.env.ENROW_MCP_CARD === '1';
+
+// stdout is the JSON-RPC channel of this transport: the log line of the card
+// goes to stderr.
+const server = createEnrowServer(requireEnvKey, undefined, undefined, { card, cardLog: (line) => console.error(line) });
 const transport = new StdioServerTransport();
 await server.connect(transport);

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { RequestId } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { registerContactCard } from './card/tool.js';
 import { CHANNEL_PROOF_HEADER, computeChannelProof, type ChannelSecretProvider } from './channel-proof.js';
 
 const BASE_URL = 'https://api.enrow.io';
@@ -92,12 +93,13 @@ function bodyText({ raw, data }: { raw: string; data: unknown }): string {
 
 // Whether the plan tools exist for a connection, as the Enrow API answered it:
 // by SHA-256 of the credential, never the credential itself, for 5 minutes, at
-// most 1,000 connections (the oldest answer goes first).
+// most 1,000 connections (the oldest answer goes first). The same answer says
+// whether the connection gets the contact card (`card`, see `keptCardAccess`).
 const PLANS_ACCESS_TTL_MS = 5 * 60 * 1000;
 const PLANS_ACCESS_MAX = 1000;
 const PLANS_ACCESS_TIMEOUT_MS = 2000;
 let plansAccessTimeoutMs = PLANS_ACCESS_TIMEOUT_MS;
-const plansAccess = new Map<string, { plans: boolean; at: number }>();
+const plansAccess = new Map<string, { plans: boolean; card: boolean; at: number }>();
 
 /** Forgets every answer kept by `fetchPlansAccess` (tests). */
 export function resetPlansAccessCache(): void {
@@ -166,12 +168,14 @@ async function askPlansAccess(
   signal: AbortSignal,
 ): Promise<boolean> {
   let plans: boolean;
+  let card = false;
   try {
     const sent = await sendSigned(() => credential, getChannelSecret, 'GET', '/mpp/access', undefined, signal);
     if ('failure' in sent) return false;
     const { status } = sent.res;
     if (status === 200 && sent.data !== undefined) {
       plans = sent.data?.plans === true;
+      card = sent.data?.card === true;
     } else if (status >= 400 && status < 500 && status !== 429) {
       plans = false;
     } else {
@@ -184,9 +188,30 @@ async function askPlansAccess(
   if (signal.aborted) return false;
 
   plansAccess.delete(key);
-  plansAccess.set(key, { plans, at: Date.now() });
+  plansAccess.set(key, { plans, card, at: Date.now() });
   while (plansAccess.size > PLANS_ACCESS_MAX) plansAccess.delete(plansAccess.keys().next().value as string);
   return plans;
+}
+
+/**
+ * Whether the Enrow API opens the contact card (`show_contact_card` and the
+ * page that shows it) to this connection: the `card` field of the answer of
+ * `GET /mpp/access`, as `fetchPlansAccess` kept it. It asks nothing itself:
+ * call it once `fetchPlansAccess` has returned for the same credential, so
+ * that one request to the API answers both. `false` for an API key, for an
+ * answer that was not kept (a failure, a deadline) and for one older than 5
+ * minutes. Never throws.
+ */
+export function keptCardAccess(credential: string): boolean {
+  let sentCredential: string;
+  try {
+    sentCredential = new Headers({ 'x-api-key': credential }).get('x-api-key') ?? '';
+  } catch {
+    return false;
+  }
+  if (!sentCredential.startsWith(PLUGIN_TOKEN_PREFIX)) return false;
+  const kept = plansAccess.get(createHash('sha256').update(sentCredential, 'utf8').digest('hex'));
+  return kept !== undefined && Date.now() - kept.at < PLANS_ACCESS_TTL_MS && kept.card;
 }
 
 /**
@@ -208,14 +233,22 @@ async function askPlansAccess(
  * With `options.plans` true, and only then, two tools follow the thirteen:
  * `list_plans` and `get_plan_payment_link` (see `fetchPlansAccess`). Without
  * it, the tools and their definitions are those of 1.2.0, to the byte.
+ *
+ * With `options.card` true, and only then, `show_contact_card` comes last,
+ * after every other tool, with the page that shows its card: the server then
+ * has the `resources` capability as well (see `registerContactCard`). Without
+ * it, nothing of the card exists: no tool, no resource, no capability.
+ * `options.cardLog` takes the one log line of each call of the card instead of
+ * `console.log`: over stdio, stdout carries the protocol and nothing else.
  */
 export function createEnrowServer(
   getApiKey: () => string,
   getChannelSecret?: ChannelSecretProvider,
   onCredentialRefused?: (message: string, requestId: RequestId) => void,
-  options?: { plans?: boolean },
+  options?: { plans?: boolean; card?: boolean; cardLog?: (line: string) => void },
 ): McpServer {
   const plans = options?.plans === true;
+  const card = options?.card === true;
 
   // What a tool answers once its request to the Enrow API went: a refusal or a
   // failure is a tool error. `more` follows the text of a refusal. `extra` is
@@ -465,7 +498,22 @@ export function createEnrowServer(
     async (_params, extra) => request(extra, 'GET', '/account/info')
   );
 
-  if (!plans) return server;
+  // ── Contact card ── Only for a connection that the Enrow API opens it to,
+  // and always the last tool of the list. It reads results with the credential
+  // of the connection, as the get_* tools do, and a refusal is answered as
+  // theirs.
+  const withCard = (): McpServer => {
+    if (card) {
+      registerContactCard(server, {
+        read: (path, signal) => sendSigned(getApiKey, getChannelSecret, 'GET', path, undefined, signal),
+        refused: answer,
+        ...(options?.cardLog ? { log: options.cardLog } : {}),
+      });
+    }
+    return server;
+  };
+
+  if (!plans) return withCard();
 
   // ── Plans ── Only for a connection that the Enrow API opens them to.
 
@@ -505,5 +553,5 @@ export function createEnrowServer(
     }
   );
 
-  return server;
+  return withCard();
 }

@@ -12,12 +12,15 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsup src/index.ts src/http.ts src/lambda.ts --format esm --target node18 --external @aws-sdk/client-ssm",
+    "build": "tsup src/index.ts src/http.ts src/lambda.ts --format esm --target node18 --external @aws-sdk/client-ssm && npm run build:card",
+    "build:card": "node scripts/build-card.mjs",
     "build:lambda": "npm run build && rm -rf .lambda-build && mkdir -p .lambda-build && cp -r dist package.json package-lock.json .lambda-build/ && cd .lambda-build && npm ci --omit=dev --ignore-scripts",
     "dev": "tsx src/index.ts",
     "start:http": "node dist/http.js",
     "dev:http": "tsx src/http.ts",
+    "pretest": "npm run build:card",
     "test": "node --import tsx --test src/*.test.ts",
+    "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -45,11 +48,15 @@
     "@codegenie/serverless-express": "^5.0.0",
     "@hono/node-server": "^1.19.9",
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "zod": "^3.24.4"
+    "zod": "^3.25.0"
   },
   "devDependencies": {
     "@aws-sdk/client-ssm": "^3.1142.0",
+    "@modelcontextprotocol/ext-apps": "1.7.5",
     "@types/node": "^20.0.0",
+    "country-flag-icons": "1.6.20",
+    "esbuild": "0.27.7",
+    "libphonenumber-js": "1.13.18",
     "tsup": "^8.0.0",
     "tsx": "^4.0.0",
     "typescript": "^5.3.0"

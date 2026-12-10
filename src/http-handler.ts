@@ -23,7 +23,7 @@ import { getRequestListener } from '@hono/node-server';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { isJSONRPCNotification, isJSONRPCRequest, type RequestId } from '@modelcontextprotocol/sdk/types.js';
 import type { ChannelSecretProvider } from './channel-proof.js';
-import { createEnrowServer, fetchPlansAccess } from './server.js';
+import { createEnrowServer, fetchPlansAccess, keptCardAccess } from './server.js';
 
 const MCP_PATH = process.env.MCP_PATH ?? '/mcp';
 
@@ -138,11 +138,27 @@ function withoutSelfCancellations(body: unknown): unknown {
 // them. For any other body, and any connection the API does not open them to,
 // the server is the one of 1.2.0, and a call of either tool is an unknown tool.
 const PLAN_TOOLS = new Set<unknown>(['list_plans', 'get_plan_payment_link']);
-function asksForPlans(body: unknown): boolean {
+function asksFor(tools: ReadonlySet<unknown>, body: unknown): boolean {
   return (Array.isArray(body) ? body : [body]).some(
     (message) =>
       isJSONRPCRequest(message) &&
-      (message.method === 'tools/list' || (message.method === 'tools/call' && PLAN_TOOLS.has(message.params?.name))),
+      (message.method === 'tools/list' || (message.method === 'tools/call' && tools.has(message.params?.name))),
+  );
+}
+const asksForPlans = (body: unknown) => asksFor(PLAN_TOOLS, body);
+
+// The contact card (`show_contact_card` and the page that shows it) exists
+// only for a connection that the Enrow API opens it to (see `keptCardAccess`).
+// More requests would see it than a tool set: an initialize answers with the
+// `resources` capability, and the resources methods list and read the page.
+// For any other body, and any connection the API does not open it to, the
+// server has no card, no resource and no such capability.
+const CARD_TOOLS = new Set<unknown>(['show_contact_card']);
+const CARD_METHODS = new Set<unknown>(['initialize', 'resources/list', 'resources/templates/list', 'resources/read']);
+function asksForCard(body: unknown): boolean {
+  return (
+    asksFor(CARD_TOOLS, body) ||
+    (Array.isArray(body) ? body : [body]).some((message) => isJSONRPCRequest(message) && CARD_METHODS.has(message.method))
   );
 }
 
@@ -264,7 +280,13 @@ export async function listener(
     return;
   }
 
-  const plans = asksForPlans(parsedBody) ? await fetchPlansAccess(apiKey, getChannelSecret) : false;
+  // One answer of the Enrow API says both: it is asked, at most once, when the
+  // body would see the plan tools or the contact card.
+  const forPlans = asksForPlans(parsedBody);
+  const forCard = asksForCard(parsedBody);
+  const plansOpen = forPlans || forCard ? await fetchPlansAccess(apiKey, getChannelSecret) : false;
+  const plans = forPlans && plansOpen;
+  const card = forCard && keptCardAccess(apiKey);
 
   // Stateless: a fresh server + transport per request. A tool call whose
   // plugin token the Enrow API refuses leaves the text of its error here,
@@ -276,7 +298,7 @@ export async function listener(
     (message, requestId) => {
       refusals.set(requestId, message);
     },
-    { plans },
+    { plans, card },
   );
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

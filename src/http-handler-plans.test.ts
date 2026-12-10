@@ -132,7 +132,7 @@ test('an API key is never asked about, and gets the list of 1.2.0', async () => 
   assert.deepEqual(sent, []);
 });
 
-test('an initialize, a notification, or a call of one of the thirteen tools asks nothing', async () => {
+test('a notification, or a call of one of the thirteen tools asks nothing; an initialize asks once, for the contact card', async () => {
   upstreamAt['/mpp/access'] = OPEN;
   assert.equal((await post(PLUGIN_TOKEN, INITIALIZE)).status, 200);
   assert.deepEqual(await post(PLUGIN_TOKEN, INITIALIZED), { status: 202, body: '' });
@@ -140,7 +140,7 @@ test('an initialize, a notification, or a call of one of the thirteen tools asks
   upstream = answer(200, { id: ID });
   await post(PLUGIN_TOKEN, [FIND_EMAIL, ACCOUNT_INFO]);
   // The calls of a batch go in either order.
-  assert.deepEqual([...sent].sort(), ['/account/info', '/account/info', '/email/find/single']);
+  assert.deepEqual([...sent].sort(), ['/account/info', '/account/info', '/email/find/single', '/mpp/access']);
 });
 
 test('closed, a call of either plan tool is an unknown tool, and the Enrow API is never asked for plans or a link', async () => {
